@@ -131,21 +131,54 @@ const __TWEAKS_STYLE = `
   .twk-swatch::-webkit-color-swatch-wrapper{padding:0}
   .twk-swatch::-webkit-color-swatch{border:0;border-radius:5.5px}
   .twk-swatch::-moz-color-swatch{border:0;border-radius:5.5px}
+
+  .twk-launcher{position:fixed;right:16px;bottom:16px;z-index:2147483646;
+    display:flex;align-items:center;gap:7px;padding:8px 13px;
+    background:rgba(250,249,247,.85);color:#29261b;
+    -webkit-backdrop-filter:blur(20px) saturate(160%);backdrop-filter:blur(20px) saturate(160%);
+    border:.5px solid rgba(255,255,255,.6);border-radius:999px;cursor:pointer;
+    font:11.5px/1 ui-sans-serif,system-ui,-apple-system,sans-serif;font-weight:500;
+    box-shadow:0 1px 0 rgba(255,255,255,.5) inset,0 8px 24px rgba(0,0,0,.14);
+    transition:transform .15s,box-shadow .15s,opacity .15s;opacity:.78}
+  .twk-launcher:hover{opacity:1;transform:translateY(-1px);
+    box-shadow:0 1px 0 rgba(255,255,255,.5) inset,0 12px 28px rgba(0,0,0,.18)}
+  .twk-launcher svg{opacity:.7}
 `;
 
 // ── useTweaks ───────────────────────────────────────────────────────────────
-// Single source of truth for tweak values. setTweak persists via the host
-// (__edit_mode_set_keys → host rewrites the EDITMODE block on disk).
+// Single source of truth for tweak values. In the editor, setTweak persists via
+// the host (__edit_mode_set_keys → rewrites the EDITMODE block on disk). On a
+// deployed standalone site, persistence falls back to localStorage so visitor
+// tweaks survive a refresh.
+const __TWEAKS_LS_KEY = 'tweaks:v1';
+const __IN_EDITOR = (() => {
+  try { return window.parent !== window; } catch (e) { return false; }
+})();
+
 function useTweaks(defaults) {
-  const [values, setValues] = React.useState(defaults);
+  const [values, setValues] = React.useState(() => {
+    if (__IN_EDITOR) return defaults;
+    try {
+      const saved = JSON.parse(localStorage.getItem(__TWEAKS_LS_KEY) || '{}');
+      return { ...defaults, ...saved };
+    } catch (e) { return defaults; }
+  });
   // Accepts either setTweak('key', value) or setTweak({ key: value, ... }) so a
   // useState-style call doesn't write a "[object Object]" key into the persisted
   // JSON block.
   const setTweak = React.useCallback((keyOrEdits, val) => {
     const edits = typeof keyOrEdits === 'object' && keyOrEdits !== null
       ? keyOrEdits : { [keyOrEdits]: val };
-    setValues((prev) => ({ ...prev, ...edits }));
-    window.parent.postMessage({ type: '__edit_mode_set_keys', edits }, '*');
+    setValues((prev) => {
+      const next = { ...prev, ...edits };
+      if (!__IN_EDITOR) {
+        try { localStorage.setItem(__TWEAKS_LS_KEY, JSON.stringify(next)); } catch (e) {}
+      }
+      return next;
+    });
+    if (__IN_EDITOR) {
+      try { window.parent.postMessage({ type: '__edit_mode_set_keys', edits }, '*'); } catch (e) {}
+    }
   }, []);
   return [values, setTweak];
 }
@@ -158,7 +191,13 @@ function useTweaks(defaults) {
 // flips off in lockstep; the host echoes __deactivate_edit_mode back which
 // is what actually hides the panel.
 function TweaksPanel({ title = 'Tweaks', children }) {
-  const [open, setOpen] = React.useState(false);
+  // In editor: starts closed, host opens via __activate_edit_mode.
+  // Standalone: respect a localStorage flag so visitors who dismissed it stay dismissed.
+  const [open, setOpen] = React.useState(() => {
+    if (__IN_EDITOR) return false;
+    try { return localStorage.getItem('tweaks:visible') !== '0'; }
+    catch (e) { return true; }
+  });
   const dragRef = React.useRef(null);
   const offsetRef = React.useRef({ x: 16, y: 16 });
   const PAD = 16;
@@ -190,19 +229,29 @@ function TweaksPanel({ title = 'Tweaks', children }) {
   }, [open, clampToViewport]);
 
   React.useEffect(() => {
+    if (!__IN_EDITOR) return;
     const onMsg = (e) => {
       const t = e?.data?.type;
       if (t === '__activate_edit_mode') setOpen(true);
       else if (t === '__deactivate_edit_mode') setOpen(false);
     };
     window.addEventListener('message', onMsg);
-    window.parent.postMessage({ type: '__edit_mode_available' }, '*');
+    try { window.parent.postMessage({ type: '__edit_mode_available' }, '*'); } catch (e) {}
     return () => window.removeEventListener('message', onMsg);
   }, []);
 
   const dismiss = () => {
     setOpen(false);
-    window.parent.postMessage({ type: '__edit_mode_dismissed' }, '*');
+    if (__IN_EDITOR) {
+      try { window.parent.postMessage({ type: '__edit_mode_dismissed' }, '*'); } catch (e) {}
+    } else {
+      try { localStorage.setItem('tweaks:visible', '0'); } catch (e) {}
+    }
+  };
+
+  const reopen = () => {
+    setOpen(true);
+    try { localStorage.setItem('tweaks:visible', '1'); } catch (e) {}
   };
 
   const onDragStart = (e) => {
@@ -227,7 +276,25 @@ function TweaksPanel({ title = 'Tweaks', children }) {
     window.addEventListener('mouseup', up);
   };
 
-  if (!open) return null;
+  if (!open) {
+    // In editor, the host's toolbar toggle re-opens. Standalone gets its own
+    // small floating launcher so visitors can bring the panel back.
+    if (__IN_EDITOR) return null;
+    return (
+      <>
+        <style>{__TWEAKS_STYLE}</style>
+        <button className="twk-launcher" onClick={reopen}
+                aria-label="Open tweaks panel" title="Customize">
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round">
+            <circle cx="4" cy="4" r="1.5"/><line x1="4" y1="6" x2="4" y2="14"/>
+            <circle cx="8" cy="10" r="1.5"/><line x1="8" y1="2" x2="8" y2="8"/><line x1="8" y1="12" x2="8" y2="14"/>
+            <circle cx="12" cy="6" r="1.5"/><line x1="12" y1="8" x2="12" y2="14"/><line x1="12" y1="2" x2="12" y2="4"/>
+          </svg>
+          <span>Tweaks</span>
+        </button>
+      </>
+    );
+  }
   return (
     <>
       <style>{__TWEAKS_STYLE}</style>
